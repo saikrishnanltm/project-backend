@@ -1,230 +1,194 @@
 # CodeSage
 
-RAG system for querying GitHub repositories in natural language, built around
-AST-based chunking, hybrid retrieval, and a LangGraph agentic pipeline.
+Ask questions about any public GitHub repository in plain English and get answers with **clickable citations** to the exact files and lines.
+
+Paste a repo URL, wait for it to be indexed, then ask things like *"Where is authentication handled?"* or *"How does the job queue work?"*. Every answer is checked against the code that was actually retrieved, and carries a confidence label.
+
+- Live app: https://codebase12.app
+- Frontend repo: [Frontend-updated](https://github.com/saikrishnanltm/Frontend-updated)
+
+## Features
+
+- **Natural-language Q&A over a repo**, with file and line-range citations
+- **Language-aware AST chunking**: one chunk per function, method or class
+- **Hybrid retrieval**: dense vector search (ChromaDB) + keyword search (Postgres full-text), merged with Reciprocal Rank Fusion
+- **Self-verifying answers**: a LangGraph pipeline checks citations and retries once with a broadened query
+- **Async ingestion**: cloning and indexing run in a background worker (Redis + RQ)
+- **Multi-tenant**: data is filtered by collection, repo and user
+- **API platform**: auth (including Google and GitHub OAuth), API keys, rate limiting, usage-based billing, shareable answer links, conversation history, GitHub webhooks
 
 ## Architecture
 
-```
-Ingestion:  GitHub repo -> AST chunker -> ChromaDB (dense) + BM25 (sparse)
-Query:      User query -> Hybrid retrieval (RRF fusion) -> LangGraph agent -> Answer
+```mermaid
+flowchart LR
+    U[User] --> FE[React + Vite frontend]
+    FE --> CD[Caddy: HTTPS reverse proxy]
+    CD --> API[FastAPI backend]
+    API --> PG[(Postgres)]
+    API --> RQ[(Redis / RQ queue)]
+    RQ --> W[Worker]
+    W --> CH[(ChromaDB)]
+    W --> PG
+    API --> G[LangGraph query pipeline]
+    G --> CH
+    G --> PG
+    G --> LLM[Groq LLM]
 ```
 
-- **AST chunker** (`app/chunker.py`) — parses each Python file's AST and emits
-  one chunk per function/method/class, instead of blindly splitting by lines.
-  Falls back to a sliding-window text splitter for unparseable or non-Python
-  files.
-- **Hybrid retrieval** (`app/retriever.py`) — combines ChromaDB dense vector
-  search (`sentence-transformers/all-MiniLM-L6-v2` by default) with BM25
-  keyword search, merged via **Reciprocal Rank Fusion (RRF)**. Dense catches
-  conceptual/paraphrased questions; BM25 catches exact identifiers, error
-  strings, and decorators. RRF combines the two rank lists without needing to
-  normalize incomparable similarity scores.
-- **LangGraph pipeline** (`app/graph.py`) — a `triage -> retrieve -> generate
-  -> verify` agent graph. `verify` checks the generated answer's citations
-  against the retrieved chunk set and loops back to `retrieve` once with a
-  broadened query if it detects a hallucinated citation or an empty answer.
-- **API** (`app/main.py`) — FastAPI app with `/ingest` and `/query` endpoints,
-  deployable to Railway like your other projects.
+### Ingestion path
 
-## Setup
+1. `POST /ingest` creates a job and puts it on a Redis queue (RQ).
+2. A **worker** picks it up and runs `git clone` on the repository.
+3. The **chunkers** split each file into function/class-level chunks (see below).
+4. The **indexer** embeds chunks with `sentence-transformers/all-MiniLM-L6-v2` into **ChromaDB**, and stores each chunk's text in **Postgres**, where a generated `tsvector` column with a GIN index powers keyword search.
+5. The frontend polls the job until it completes.
+
+Redis is only the job queue. It never talks to GitHub and does not store vectors.
+
+### Query path
+
+```mermaid
+flowchart LR
+    T[Triage] --> R[Retrieve] --> GN[Generate] --> V[Verify]
+    V -- "unverified or empty: retry once" --> R
+```
+
+| Node | What it does |
+|---|---|
+| **Triage** | Classifies the question |
+| **Retrieve** | Dense search in Chroma + full-text search in Postgres, fused with RRF |
+| **Generate** | The LLM answers using only the retrieved chunks, with citations |
+| **Verify** | Checks that every citation points to a retrieved chunk. If the answer is empty although chunks were available, or citations are unverified or hallucinated, it retries retrieval **once** with a broadened query |
+
+Answers carry a confidence label: **high** (verified first time), **medium** (verified only after the broadened retry) or **low** (still unverified, hallucinated or empty after the retry budget is spent).
+
+### Chunking
+
+| Files | Method |
+|---|---|
+| Python | Built-in `ast` module |
+| JS, JSX, TS, TSX, Java, HTML, CSS, SCSS | [tree-sitter](https://tree-sitter.github.io/) grammars (`app/ts_chunker.py`) |
+| Anything else (e.g. Go) | Falls back to text splitting, so no file is dropped |
+
+Each chunk stores its file path, line range and qualified name, which is what produces citations like `path/to/file.py:42-78 (ClassName.method)`. tree-sitter is imported lazily, so Python-only repositories never load it.
+
+### Hybrid retrieval
+
+- **Dense**: ChromaDB similarity search, filtered by `collection`, `repo` and `user_id`.
+- **Sparse**: Postgres full-text search. Each chunk is a row with a generated `tsvector` column (`'simple'` configuration, so identifiers are not stemmed) and a GIN index, queried with `websearch_to_tsquery` and ranked with `ts_rank_cd`.
+- **Fusion**: Reciprocal Rank Fusion, `score = Σ 1 / (k + rank + 1)` with `k = 60` (`RRF_K`).
+
+This replaced an earlier in-process BM25 index that was pickled to disk. Moving the sparse index into Postgres made it durable, shared between the API and the worker, and filterable per user and repo. Note that `ts_rank_cd` is not BM25 (no corpus-wide IDF or length normalisation); RRF with the dense results compensates for this.
+
+## Tech stack
+
+| Area | Tools |
+|---|---|
+| Backend | Python, FastAPI, LangGraph |
+| Retrieval | ChromaDB, Postgres full-text search, sentence-transformers (MiniLM) |
+| Chunking | Python `ast`, tree-sitter |
+| Queue | Redis, RQ |
+| LLM | Groq |
+| Frontend | React, Vite |
+| Infra | Docker, Docker Compose, Caddy, Azure (Container Registry, VM, Database for PostgreSQL), GitHub Actions |
+
+## Repository layout
+
+```
+app/
+  main.py              FastAPI app and routes
+  graph.py             LangGraph pipeline (triage, retrieve, generate, verify)
+  retriever.py         Hybrid retrieval and RRF fusion
+  chunker.py           Python AST chunking and chunker dispatch
+  ts_chunker.py        tree-sitter chunking for other languages
+  indexer.py           Embeds and stores chunks
+  jobs.py              Ingestion jobs (RQ)
+  chroma_client.py     Chroma client (local-file or networked server mode)
+  db.py                Postgres connection and schema
+  auth.py, google_oauth.py, github_oauth.py   Authentication
+  api_keys.py, ratelimit.py, billing.py       API platform
+  repos.py, conversations.py, shares.py       Repos, chat history, shared answers
+  github_webhooks.py, email_sender.py         Integrations
+  config.py            Settings and environment variables
+worker.py              RQ worker entry point
+tests/                 Unit tests (e.g. tree-sitter chunker)
+Dockerfile
+docker-compose.yml     Local dev infrastructure (Postgres, Redis, Chroma)
+.github/workflows/     CI/CD (build-and-deploy)
+```
+
+## Local development
+
+### Prerequisites
+
+Python 3.11+, Docker, Git.
+
+### 1. Start the infrastructure
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
+docker compose up -d
+```
+
+This starts **Postgres 16**, **Redis 7** and an optional **Chroma** server (port 8001). Chroma is only needed for networked mode, where several workers share one vector store. If `CHROMA_SERVER_HOST` is not set, the app uses the local-file Chroma client and the Chroma container is unused.
+
+### 2. Install and configure
+
+```bash
 pip install -r requirements.txt
-cp .env.example .env            # then add your GROQ_API_KEY
+cp .env.example .env   # then fill in your values
 ```
 
-## Usage
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Postgres connection string (defaults to the docker-compose database) |
+| `REDIS_URL` | Redis connection string |
+| `GROQ_API_KEY` | LLM provider key |
+| `EMBEDDING_MODEL` | Defaults to `sentence-transformers/all-MiniLM-L6-v2` |
+| `RRF_K` | RRF damping constant, default `60` |
+| `CHROMA_SERVER_HOST` | Set only to use networked Chroma |
 
-### Option A — CLI (fastest for a demo)
+In production, `DATABASE_URL` and `REDIS_URL` must be set explicitly.
 
-Run it with no arguments and it'll prompt you to paste a GitHub link:
+### 3. Run the API and the worker
 
 ```bash
-python scripts/ingest_repo.py
-Paste a GitHub link (or a local repo path): https://github.com/someuser/somerepo
+uvicorn app.main:app --reload --port 8000
+python worker.py        # in a second terminal
 ```
 
-Or pass the link directly (a local folder path also works):
+Interactive API docs are served at `http://localhost:8000/docs`.
+
+### 4. Run the tests
 
 ```bash
-python scripts/ingest_repo.py https://github.com/someuser/somerepo
-python scripts/ingest_repo.py https://github.com/someuser/somerepo my-repo-name
-python scripts/query.py "How does the retriever combine dense and sparse results?"
+pytest -q
 ```
 
-Once you've ingested more than one repo, list what's indexed and scope a query to just one of them:
+## Deployment
 
-```bash
-python scripts/list_repos.py
-python scripts/query.py "How does file upload work?" --repo my-repo-name
-```
+Pushing to `master` triggers the **`build-and-deploy`** GitHub Actions workflow (markdown-only changes are ignored; it can also be run manually):
 
-Without `--repo`, retrieval searches across every repo you've ever ingested — fine with one repo, but it can blend unrelated chunks into an answer once you have two or more indexed at once.
+1. Check out the code and set up Docker Buildx
+2. Log in to **Azure Container Registry**
+3. Build the image, tag it with the **commit SHA**, and push it (GitHub Actions layer cache enabled)
+4. Log in to Azure
+5. Run a deploy script on the VM through `az vm run-command`: log in to the registry, update the image tag in the VM's `docker-compose.yml`, `docker compose pull`, `docker compose up -d`, prune old images
+6. **Health check**: poll `/health` over HTTPS for up to two minutes; the workflow fails if it never responds
 
-### Option B — API
+Secrets (registry and Azure credentials) are stored in GitHub Secrets. A `concurrency` group prevents two deployments from running at once.
 
-```bash
-uvicorn app.main:app --reload
-```
+### Production topology
 
-Then paste a link into the same `source` field the CLI uses:
+On the Azure VM, Docker Compose runs five containers: **Caddy**, the **API**, the **worker**, **Redis** and **Chroma**. Only Caddy is exposed to the internet (ports 80 and 443) and obtains and renews HTTPS certificates automatically; everything else is reachable only on the internal Docker network. Postgres runs as a managed **Azure Database for PostgreSQL** server rather than a container.
 
-```bash
-curl -X POST localhost:8000/ingest \
-  -H "Content-Type: application/json" \
-  -d '{"source": "https://github.com/someuser/somerepo"}'
+## Known limitations and next steps
 
-curl -X POST localhost:8000/query \
-  -H "Content-Type: application/json" \
-  -d '{"question": "Where is the database connection configured?"}'
-```
+- **Large image (~10.7 GB)** because of ML dependencies, which slows builds and deploys. Planned: CPU-only PyTorch, a slim base image and a multi-stage build.
+- **No test job in CI yet.** The workflow deploys without running `pytest`. Planned: a test and lint job that must pass before deploy.
+- **No automatic rollback** if the post-deploy health check fails, and no job timeout.
+- **Single VM**, so no high availability.
+- **`ts_rank_cd` instead of BM25** for the keyword side (see above). Evaluating retrieval quality (recall@k, MRR) against a labelled question set is future work.
 
-`source` accepts a GitHub link (https, `.git`, or ssh) or a local folder path — it's auto-detected either way, so the same field works for both the demo and local dev.
+## License
 
-Swagger UI is at `localhost:8000/docs`.
-
-## Selling API access (usage-based billing)
-
-Developers use `/ingest` and `/query` with an API key instead of a JWT.
-Create a CodeSage account, then mint a key from the Developer API page
-(or `POST /developers/api-keys` with your login token):
-
-```bash
-# 1. Mint an API key (shown once) using your normal login token
-curl -X POST localhost:8000/developers/api-keys \
-  -H "Authorization: Bearer <your-login-token>" -H "Content-Type: application/json" \
-  -d '{"label": "my-integration"}'
-
-# 2. Buy credits (Stripe Checkout) -- see "packs" for pricing
-curl localhost:8000/developers/billing/packs
-curl -X POST localhost:8000/developers/billing/checkout \
-  -H "CODEBASE12-Key: cbi_..." -H "Content-Type: application/json" \
-  -d '{"pack_id": "starter"}'
-# -> {"checkout_url": "https://checkout.stripe.com/..."}, open it and pay
-
-# 3. Use the same /ingest and /query endpoints, with CODEBASE12-Key instead of a Bearer token
-curl -X POST localhost:8000/ingest \
-  -H "CODEBASE12-Key: cbi_..." -H "Content-Type: application/json" \
-  -d '{"source": "https://github.com/someuser/somerepo"}'
-curl -X POST localhost:8000/query \
-  -H "CODEBASE12-Key: cbi_..." -H "Content-Type: application/json" \
-  -d '{"question": "Where is the database connection configured?"}'
-```
-
-- Each `/query` (or `/query/stream`) call costs a flat `QUERY_CREDIT_COST`
-  credits, deducted before any retrieval/LLM work happens. Each `/ingest`
-  costs credits proportional to repo size (`INGEST_CREDIT_COST_PER_CHUNKS`),
-  deducted after the job completes since the true cost isn't known until
-  then. Logged-in web users (email/password or GitHub OAuth) are never
-  charged -- only `CODEBASE12-Key` requests are metered. See `app/billing.py`.
-- Credits are prepaid via Stripe Checkout (one-time purchases, not a
-  subscription) -- see `app/billing.py`'s `CREDIT_PACKS`. Requires
-  `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (a webhook endpoint at
-  `{BACKEND_PUBLIC_URL}/webhooks/stripe` listening for
-  `checkout.session.completed`) -- see `.env.example`.
-- An API customer is its own principal, separate from `users` -- see
-  `GET /developers/api-keys`, `POST /developers/api-keys` (mint another
-  key for your org), and `GET /developers/usage` (balance + transaction
-  history). `/repos` also works with an API key, scoped to that org the
-  same way it's scoped per-user for a logged-in account.
-
-## Deploying to Railway
-
-The repo builds as a Docker image (`Dockerfile`) with the embedding model
-baked in at build time, so cold starts don't need a live model download.
-
-1. **Push this repo to GitHub**, then in Railway: New Project → Deploy from
-   GitHub repo.
-2. **Attach a Volume** — this is the step it's easy to skip and then wonder
-   why your index disappears on every redeploy. Railway's filesystem is
-   ephemeral outside of a Volume. In your service settings: Volumes → New
-   Volume → mount path `/app/data`. This is where both ChromaDB
-   (`/app/data/chroma`) and the BM25 pickle (`/app/data/bm25_index.pkl`)
-   persist.
-3. **Set environment variables** (Service → Variables): at minimum
-   `GROQ_API_KEY`. Everything else in `.env.example` has a working default.
-   Railway sets `$PORT` itself — don't set it manually.
-4. **Deploy.** Railway builds the Dockerfile and starts the service per
-   `railway.json` (`healthcheckPath: /health`, 120s timeout to cover the
-   image's first boot).
-5. **Ingest your repo(s) against the live URL** once it's up:
-   ```bash
-   curl -X POST https://<your-app>.up.railway.app/ingest \
-     -H "Content-Type: application/json" \
-     -d '{"repo_url": "https://github.com/someuser/somerepo"}'
-   ```
-   Do this once per repo after each deploy that touches the Volume, or
-   automate it as a post-deploy step if you want ingestion to survive
-   redeploys automatically.
-
-**Things to know before you rely on this for the live panel demo:**
-- Free/small Railway plans have limited RAM — `sentence-transformers` +
-  ChromaDB + a loaded BM25 index for a large repo can get memory-hungry.
-  Test against your actual repo size before demo day, not a toy repo.
-- `/ingest` clones via `git clone` inside the container — private repos
-  need a `GIT_ASKPASS`/token setup this project doesn't include yet.
-- CORS is wide open (`allow_origins=["*"]`) for demo convenience. Tighten
-  this in `app/main.py` before pointing real traffic at it.
-
-## Tests
-
-```bash
-pytest tests/
-```
-
-`tests/test_chunker.py` covers chunking correctness and the RRF fusion math
-without needing ChromaDB, sentence-transformers, or Groq installed — good for
-a quick CI check or a live demo of "here's how I verified retrieval quality."
-
-## Notes for the panel demo
-
-- Swap `GROQ_API_KEY` for any Groq-hosted model; if it's unset, `/query`
-  still returns the retrieved, cited context so retrieval quality can be
-  demoed independently of generation.
-- Currently only `.py` files are AST-chunked (`app/config.py ->
-  supported_extensions`). Extend with a JS/TS/Go parser (e.g. `tree-sitter`)
-  for polyglot repos — the chunker's `Chunk` dataclass and metadata shape
-  don't need to change.
-- BM25 is rebuilt in memory on each ingest (see the docstring in
-  `indexer.py`); fine at repo scale, but call that out if asked about
-  scaling to a multi-repo index.
-
-## API platform: keys, limits, collections, uploads
-
-**Per-key limits.** Each API key has its own rate limit (requests/minute, counted in
-Redis; over it you get `429` + `Retry-After`) and an optional monthly credit cap (over it
-you get `403`). Set them when creating a key or later with
-`PATCH /developers/api-keys/{id}` (`null` = server default, `0` = unlimited). Defaults:
-`DEFAULT_KEY_RATE_LIMIT_PER_MIN=60`, `DEFAULT_KEY_MONTHLY_CREDIT_CAP=0` (no cap).
-`GET /developers/api-keys` returns `last_used_at` plus usage per key (this UTC month and
-all time). Usage counts *metered* calls: `/query`, `/query/stream`, `/ingest`, `/upload`.
-
-**Starter credits.** New developer accounts get `STARTER_CREDITS` (default 100) once, as
-soon as their email is verified (OAuth accounts are verified at signup). Set it to `0` to
-disable. It is a one-time ledger entry (`starter_credits`), so it can't be granted twice.
-
-**Collections.** Group sources by name. Pass `collection` to `/ingest` or `/upload`
-(created on first use), then pass the same `collection` to `/query` to search only inside
-it. `POST/GET /collections`, `GET/DELETE /collections/{name}`. Re-ingesting a repo without
-`collection` leaves it in its collection.
-
-**Uploads.** `POST /upload` (multipart: `files`, `source_name?`, `collection?`) indexes
-Markdown, text, HTML, PDF, CSV and JSON with a prose-aware chunker (`app/doc_chunker.py`:
-splits on headings and paragraphs; PDF citations use page numbers). An upload becomes a
-source like a repo, so `/repos`, `repo_filter` and `DELETE /repos/{name}` work on it.
-Limits: `MAX_UPLOAD_FILES` (10) and `MAX_UPLOAD_BYTES_TOTAL` (5 MB), indexed inline.
-
-**GitHub Action.** `integrations/github-action/` re-indexes a repo on every release.
-
-New dependencies: `python-multipart`, `pypdf`. The schema changes are additive and applied
-on startup (`init_db`).
-
-Run the new tests with a scratch Postgres + Redis:
-
-```bash
-TEST_DATABASE_URL=postgresql://user:pass@localhost/db TEST_REDIS_URL=redis://localhost:6379/0 \
-  pytest tests/test_api_platform.py tests/test_doc_chunker.py
-```
+Add a license of your choice.
